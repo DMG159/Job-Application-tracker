@@ -20,11 +20,9 @@ SENT_QUERY_TEMPLATE = 'in:sent newer_than:{days}d ("apply" OR "application" OR "
 REPLY_QUERY_TEMPLATE = 'in:inbox newer_than:{days}d -from:me'
 ACK_QUERY_TEMPLATE = ( """in:inbox newer_than:40d -from:me ("thank you for your application" OR "we received your application" OR "application received" OR "Thank you for your interest" OR "your application to" OR subject:"application to" ) """
 )
-print(ACK_QUERY_TEMPLATE);
-x = input("Press Enter to continue")
 
 STATUS_RULES = [
-    (re.compile(r"\binterview|schedule|availability|meet(ing)?|call\b", re.I), "Interviewing"),
+    # (re.compile(r"\binterview|schedule|availability|meet(ing)?|call\b", re.I), "Interviewing"),
     # (re.compile(r"\boffer|compensation|package|accepted\b", re.I), "Offer"),
     (re.compile(r"\breject|unfortunately|reget|decided to move|not move forward\b", re.I), "Rejected"),
     # (re.compile(r"\bassessment|take-home|homework|exercise\b", re.I), "Assessment"),
@@ -143,7 +141,12 @@ class Notion:
 
     def create_page(self, props):
         url = "https://api.notion.com/v1/pages"
-        r = self.s.post(url, json={"parent": {"database_id": self.database_id}, "properties": props}, timeout=30)
+        payload = {"parent": {"database_id": self.database_id}, "properties": props}
+        r = self.s.post(url, json=payload, timeout=30)
+        if r.status_code != 200:
+            print(f"Notion API error: {r.status_code}")
+            print(f"Response: {r.text}")
+            return None
         r.raise_for_status()
         return r.json()["id"]
 
@@ -151,19 +154,36 @@ class Notion:
         url = f"https://api.notion.com/v1/pages/{page_id}"
         r = self.s.patch(url, json={"properties": props}, timeout=30)
         r.raise_for_status()
+    
+    def get_database_schema(self):
+        """Get the database schema to understand required properties"""
+        url = f"https://api.notion.com/v1/databases/{self.database_id}"
+        r = self.s.get(url, timeout=30)
+        if r.status_code == 200:
+            return r.json()
+        else:
+            print(f"Failed to get database schema: {r.status_code} - {r.text}")
+            return None
 
 def notion_props_for_application(title: str, company: Optional[str], applied_dt: datetime, thread_id: str, thread_url: str, source: Optional[str] = None, status: str = "Applied", subject: Optional[str] = None):
     props = {
         "Job Title": {"title": [{"text": {"content": title or "(no subject)"}}]},
-        "Company": {"rich_text": [{"text": {"content": company or ""}}]},
         "Status": {"select": {"name": status}},
         "Date Applied": {"date": {"start": applied_dt.date().isoformat()}},
         "Email Thread": {"url": thread_url},
         "Thread ID": {"rich_text": [{"text": {"content": thread_id}}]},
-        "Subject": {"rich_text": [{"text": {"content": subject}}]},
     }
-    if source:
-        props["Source"] = {"select": {"name": source}}
+    
+    # Only add properties if they have valid content
+    if company and company.strip():
+        props["Company"] = {"rich_text": [{"text": {"content": company.strip()}}]}
+    
+    if subject and subject.strip():
+        props["Subject"] = {"rich_text": [{"text": {"content": subject.strip()}}]}
+    
+    if source and source.strip():
+        props["Source"] = {"select": {"name": source.strip()}}
+    
     return props
 
 RE_SUBJECT_COMPANY = re.compile(r"application to ([\w .&'/-]+)", re.I)
@@ -217,6 +237,18 @@ def main(days: int = 40):
         raise SystemExit(f"Missing NOTION_TOKEN or NOTION_DATABASE_ID in env (loaded from {env_file})")
 
     notion = Notion(notion_token, notion_db)
+    
+    # Debug: Check database schema
+    print("Checking database schema...")
+    schema = notion.get_database_schema()
+    if schema:
+        print("Database properties:")
+        for prop_name, prop_info in schema.get("properties", {}).items():
+            prop_type = prop_info.get("type", "unknown")
+            print(f"  - {prop_name}: {prop_type}")
+    else:
+        print("Warning: Could not retrieve database schema")
+    
     service = gmail_service()
     state = load_state()
 
@@ -242,8 +274,12 @@ def main(days: int = 40):
             notion.update_page(page_id, props)
             print(f"Updated Notion page for thread {thread_id}")
         else:
-            notion.create_page(props)
-            print(f"Created Notion page for thread {thread_id}")
+            created_page_id = notion.create_page(props)
+            if created_page_id:
+                print(f"Created Notion page for thread {thread_id}")
+            else:
+                print(f"Failed to create Notion page for thread {thread_id}")
+                continue
         state["processed_threads"].append(thread_id)
         save_state(state)
 
@@ -270,13 +306,13 @@ def main(days: int = 40):
                 if not title:
                     title = subject.strip() or "(Unknown Role)"
                 props = notion_props_for_application(title, company, applied_dt, thread_id, thread_url, source="Email", status="Applied", subject=subject)
-                try:
-                    notion.create_page(props)
+                created_page_id = notion.create_page(props)
+                if created_page_id:
                     print(f"Created Notion page from ACK thread {thread_id} ({from_header})")
                     state["processed_threads"].append(thread_id)   
                     save_state(state)
-                except requests.HTTPError as e:
-                    print("Failed to create Notion page from ACK.")
+                else:
+                    print(f"Failed to create Notion page from ACK thread {thread_id}")
                     continue
             else:
                 if not page_id:
